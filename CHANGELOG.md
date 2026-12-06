@@ -8,6 +8,10 @@
 - A turn completes at claude's `result` event. A claude still running
   `AIUR_CLAUDE_RESULT_GRACE_MS` (default 10 s) later is killed instead of
   holding the turn open until the orchestrator's stall timeout.
+- A `claude` that exits before it reads its prompt fails that turn instead of
+  crashing the server with an unhandled `write EPIPE`. A failed start always
+  logs the exit code, signal and the last 4 KiB of claude's stderr, and every
+  start logs its `CLAUDE_CONFIG_DIR` (the path only).
 
 ## 1.3.1
 
