@@ -63,6 +63,9 @@ function providerErrorClass(event: { error?: unknown; is_api_error_message?: unk
 }
 
 /** Provider messages are one-line banners; cap them so a runaway body can't bloat the wire. */
+/** Claude stderr kept for a failed start: the tail, where the fatal line is. */
+const STDERR_TAIL_CHARS = 4096;
+
 /** How long claude may outlive its `result` event before it is reaped. */
 function resultExitGraceMs(): number {
   const raw = Number(process.env.AIUR_CLAUDE_RESULT_GRACE_MS);
@@ -239,6 +242,11 @@ export class ClaudeAppServer {
 
   private log(...args: unknown[]): void {
     if (this.debug) process.stderr.write("[debug] " + args.join(" ") + "\n");
+  }
+
+  /** Always written, with or without --debug: what an operator needs to diagnose a failed start. */
+  private warn(msg: string): void {
+    process.stderr.write("[aiur-claude] " + msg + "\n");
   }
 
   /** Resolve and cache the claude CLI version for source attribution. */
@@ -595,6 +603,9 @@ export class ClaudeAppServer {
     const args = this.buildClaudeArgs(thread, model);
     this.log(`spawn: ${this.claudePath} ${args.join(" ")}`);
     this.log(`cwd: ${thread.cwd}`);
+    // Which Claude login a start uses; the path only, never a credential.
+    const configDir = process.env.CLAUDE_CONFIG_DIR || `${os.homedir()}/.claude (default)`;
+    this.warn(`claude start: turn=${turn.id} config_dir=${configDir}`);
 
     const proc = spawn(this.claudePath, args, {
       cwd:   thread.cwd,
@@ -607,14 +618,22 @@ export class ClaudeAppServer {
     // Register exit/error promise BEFORE reading stdout so we never miss
     // early events (e.g. spawn failures where 'error' fires immediately).
     let spawnError: Error | undefined;
+    let exitSignal: NodeJS.Signals | null = null;
     const exitPromise = new Promise<number | null>((resolve) => {
-      proc.on("exit", (code) => { this.log(`exit code: ${code}`); resolve(code); });
+      proc.on("exit", (code, signal) => { this.log(`exit code: ${code}`); exitSignal = signal; resolve(code); });
       proc.on("error", (err: Error) => {
         this.log(`proc error: ${err}`);
         spawnError = err;
         resolve(null);
       });
     });
+
+    // A child that exits before reading its prompt makes the write fail with
+    // EPIPE asynchronously, as an 'error' event; unhandled, it kills the server.
+    let stdinError: Error | undefined;
+    proc.stdin.on("error", (err: Error) => { stdinError = err; this.log(`stdin error: ${err}`); });
+    proc.stdout.on("error", (err: Error) => this.log(`stdout error: ${err}`));
+    proc.stderr.on("error", (err: Error) => this.log(`stderr error: ${err}`));
 
     // Write user content to stdin, then close it
     const stdinContent = resumed ? releasePrompt : turn.user_content;
@@ -626,11 +645,11 @@ export class ClaudeAppServer {
       // stdin may be unusable if spawn failed; ignore
     }
 
-    // Capture stderr for error reporting
+    // Capture the stderr tail for error reporting
     let stderrBuf = "";
     proc.stderr?.on("data", (d: Buffer) => {
       const text = d.toString();
-      stderrBuf += text;
+      stderrBuf = (stderrBuf + text).slice(-STDERR_TAIL_CHARS);
       this.log(`stderr: ${text.trimEnd()}`);
     });
 
@@ -679,17 +698,18 @@ export class ClaudeAppServer {
 
     // Treat 0 and 130 (SIGINT) as OK; spawn errors and non-zero exits are failures
     const aborted = turn.abortController.signal.aborted;
-    if (!aborted && spawnError) {
-      throw new Error(
-        `Failed to spawn claude: ${spawnError.message}` +
-        (stderrBuf ? `\nstderr: ${stderrBuf.slice(0, 500)}` : "")
+    const failure = aborted ? undefined
+      : spawnError ? `Failed to spawn claude: ${spawnError.message}`
+      : exitCode !== null && exitCode !== 0 && exitCode !== 130 ? `claude exited with code ${exitCode}`
+      : stdinError ? `claude did not read its prompt: ${stdinError.message}`
+      : undefined;
+    if (failure) {
+      this.warn(
+        `claude failed: turn=${turn.id} code=${exitCode} signal=${exitSignal}` +
+        (stdinError ? ` stdin=${stdinError.message}` : "") +
+        `\n--- claude stderr (last ${STDERR_TAIL_CHARS} chars) ---\n${stderrBuf.trimEnd() || "(empty)"}\n--- end claude stderr ---`
       );
-    }
-    if (!aborted && exitCode !== null && exitCode !== 0 && exitCode !== 130) {
-      throw new Error(
-        `claude exited with code ${exitCode}` +
-        (stderrBuf ? `\nstderr: ${stderrBuf.slice(0, 500)}` : "")
-      );
+      throw new Error(failure + (stderrBuf ? `\nstderr: ${stderrBuf.slice(-500)}` : ""));
     }
 
     const release = thread.nativeQuestions && !aborted ? await unheld.release(deferred, thread, turn, conn, this.nativeRequests) : "";
